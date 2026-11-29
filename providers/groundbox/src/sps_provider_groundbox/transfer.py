@@ -34,16 +34,22 @@ WRITE_PART = 16 * 1024 * 1024  # under the 32 MiB a request body may have
 WRITE_PARALLEL = 4  # parts in flight, each held in memory
 READ_PART_MIB = 64  # under the 100 MB a download may have
 READ_PART = READ_PART_MIB * 1024 * 1024
-_NO_TIMEOUT = httpx.Timeout(None, connect=10.0)
+# A download may take as long as it takes, but each read waits at most READ_IDLE_S for bytes:
+# a stalled connection ends as a `timeout` instead of hanging the read.
+READ_IDLE_S = 60.0
+_DOWNLOAD = httpx.Timeout(None, connect=10.0, read=READ_IDLE_S)
 _SLOW = httpx.Timeout(900.0, connect=10.0)
 
-# $1 the temporary file, $2 the destination, then the parts in order.
+# $1 the temporary file, $2 the destination, then the parts in order. A destination that is a
+# directory exits 3 and is left as it was; `mv -T` never moves the file into one.
+_DIRECTORY = 3
 _JOIN = """set -e
 t="$1"; d="$2"; shift 2
+if [ -d "$d" ]; then exit 3; fi
 : > "$t"
 chown --reference="$1" "$t"
 for p in "$@"; do cat "$p" >> "$t"; rm -f "$p"; done
-mv -f "$t" "$d"
+mv -fT "$t" "$d"
 """
 
 
@@ -133,6 +139,8 @@ async def write(
             sandbox_id,
             ["sudo", "-n", "sh", "-c", _JOIN, "sh", f"{stem}-tmp", path, *names],
         )
+        if joined["exit_code"] == _DIRECTORY and not joined["timed_out"]:
+            raise SpsError("invalid_request", f"{path} is a directory"[:1024])
         if joined["exit_code"] != 0 or joined["timed_out"]:
             raise SpsError(
                 "provider_error",
@@ -153,7 +161,7 @@ async def _download(
 ) -> tuple[httpx.Response | None, SpsError | None]:
     """Open `GET /files?path=`: the open response, or the error it answered with."""
     request = provider._http.build_request(  # pylint: disable=protected-access
-        "GET", f"/sandboxes/{sandbox_id}/files", params={"path": path}, timeout=_NO_TIMEOUT
+        "GET", f"/sandboxes/{sandbox_id}/files", params={"path": path}, timeout=_DOWNLOAD
     )
     try:
         resp = await provider._http.send(request, stream=True)  # pylint: disable=protected-access
@@ -177,6 +185,10 @@ async def _body(resp: httpx.Response) -> AsyncIterator[bytes]:
     try:
         async for chunk in resp.aiter_bytes(1 << 16):
             yield chunk
+    except httpx.TimeoutException:
+        raise SpsError(
+            "timeout", f"The download sent nothing for {READ_IDLE_S:g} seconds", outcome="unknown"
+        ) from None
     except httpx.HTTPError:
         raise SpsError(
             "provider_error", "The download ended before the whole file", outcome="unknown"
@@ -195,8 +207,10 @@ async def _sliced(
             copied = await _exec(
                 provider,
                 sandbox_id,
+                # umask 077: the slice of a file only root may read stays root's alone.
                 [
-                    "sudo", "-n", "dd", f"if={path}", f"of={part}", "bs=1M",
+                    "sudo", "-n", "sh", "-c", 'umask 077 && exec dd "$@"', "sh",
+                    f"if={path}", f"of={part}", "bs=1M",
                     f"skip={index * READ_PART_MIB}", f"count={READ_PART_MIB}",
                     "iflag=fullblock", "status=none",
                 ],

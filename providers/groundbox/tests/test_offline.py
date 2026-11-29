@@ -56,6 +56,7 @@ class FakeGroundbox:
         self.start_as = "running"
         self.next_exec: dict[str, Any] | None = None
         self.usage = {"running_seconds": 0.0, "storage_gb_hours": 0.0}
+        self.usage_date = "Mon, 23 Nov 2026 10:05:00 GMT"
 
     # -- helpers --------------------------------------------------------------
 
@@ -94,7 +95,7 @@ class FakeGroundbox:
             return self._json(200, box)
         if rest == ["usage"]:
             usage = {"sandbox_id": box["id"], **self.usage}
-            return self._json(200, usage, {"Date": "Mon, 23 Nov 2026 10:05:00 GMT"})
+            return self._json(200, usage, {"Date": self.usage_date})
         if box["status"] != "running":
             return self._ended(box)
         if rest == ["exec"]:
@@ -173,12 +174,13 @@ class FakeGroundbox:
         if self.next_exec is not None:
             result.update(self.next_exec)
             self.next_exec = None
-        elif args[:3] == ["sudo", "-n", "sh"]:  # the join of a write in parts
+        elif args[:3] == ["sudo", "-n", "sh"] and "mv -fT" in args[4]:  # a write's join
             temporary, destination, *parts = args[6:]
             self.files[(sid, destination)] = b"".join(self.files.pop((sid, p)) for p in parts)
             assert temporary.endswith("-tmp")
-        elif args[:3] == ["sudo", "-n", "dd"]:  # one slice of a read in parts
-            named = dict(arg.split("=", 1) for arg in args[3:] if "=" in arg)
+        elif args[:4] == ["sudo", "-n", "sh", "-c"] and "dd" in args[4]:  # one read slice
+            assert args[4].startswith("umask 077")
+            named = dict(arg.split("=", 1) for arg in args[6:] if "=" in arg)
             start = int(named["skip"]) << 20
             data = self.files[(sid, named["if"])]
             self.files[(sid, named["of"])] = data[start : start + (int(named["count"]) << 20)]
@@ -304,14 +306,17 @@ def test_discovery_is_valid_and_within_the_static_one() -> None:
         "docs_url": "https://groundbox.dev/docs",
     }
     assert found.limits.file_bytes >= 1 << 30
-    assert found.limits.cost_final_within_seconds == 60
+    assert found.limits.cost_final_within_seconds == 90
     assert within(found, GroundboxProvider.static_discovery()) == []
     klass = found.classes[0]
     assert klass.resources["sizes"][15] == {"cpu": 16, "memory_mib": [1024, 65536]}
     assert klass.lifetime_timer["step_seconds"] == 60
     assert {(p.item, str(p.price_usd), p.unit) for p in klass.prices if not p.included} == {
-        ("cpu", "0.04", "vcpu_hour")
+        ("cpu", "0.04", "vcpu_hour"),
+        ("disk", "0.0000694444444444", "gb_hour"),
     }
+    kept = next(p for p in klass.prices if p.item == "disk" and not p.included)
+    assert tuple(kept.states or ()) == ("paused", "stopped")
 
 
 def test_discovery_proves_the_key() -> None:
@@ -404,6 +409,38 @@ def test_create_refuses_what_groundbox_does_not_offer(fields: dict[str, Any]) ->
     assert fake.requests == []  # nothing was asked of Groundbox, so nothing was created
 
 
+@pytest.mark.parametrize(
+    "resources",
+    [
+        {"kernel": "dedicated"},
+        {"kernel": ["shared", "dedicated"]},
+        {"package_manager": "apt"},
+        {"libc": ["musl", "glibc"]},
+        {"run_seconds": 3600},
+        {"process_seconds": 600},
+        {"arch": "amd64", "root": ["sudo"]},
+    ],
+)
+def test_create_meets_every_ask_its_discovery_states(resources: dict[str, Any]) -> None:
+    run(new_box(make(FakeGroundbox()), resources=resources))
+
+
+@pytest.mark.parametrize(
+    "resources",
+    [
+        {"kernel": "shared"},
+        {"package_manager": "apk"},
+        {"libc": "musl"},
+        {"run_seconds": 3601},
+        {"process_seconds": 2592001},
+    ],
+)
+def test_create_refuses_asks_beyond_its_discovery(resources: dict[str, Any]) -> None:
+    fake = FakeGroundbox()
+    raises("unsupported", new_box(make(fake), resources=resources))
+    assert fake.requests == []
+
+
 def test_create_refuses_a_lifetime_that_is_not_a_number() -> None:
     raises("invalid_request", new_box(make(FakeGroundbox()), lifetime_seconds=0))
 
@@ -470,6 +507,18 @@ def test_get_maps_the_status(status: str, state: str) -> None:
         return (await provider.get(sandbox_id)).state
 
     assert run(scenario()) == state
+
+
+def test_an_unknown_status_is_never_read_as_an_end() -> None:
+    fake = FakeGroundbox()
+    provider = make(fake)
+
+    async def scenario() -> Any:
+        sandbox_id = await new_box(provider)
+        fake.boxes[sandbox_id]["status"] = "migrating"
+        return await provider.get(sandbox_id)
+
+    raises("provider_error", scenario())
 
 
 def test_list_filters_by_every_label_and_leaves_out_ended_sandboxes() -> None:
@@ -748,7 +797,49 @@ def test_a_large_file_is_read_in_slices(monkeypatch: pytest.MonkeyPatch) -> None
     sandbox_id, size, back = run(scenario())
     assert (size, back == data) == (len(data), True)
     assert fake.files == {(sandbox_id, "/tmp/big"): data}  # the temporary slice is gone
-    assert sum(1 for body in fake.execs if body["args"][2] == "dd") == 3
+    assert sum(1 for body in fake.execs if "dd" in body["args"][4]) == 3
+
+
+def test_a_large_write_to_a_directory_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(transfer, "WRITE_PART", 1000)
+    fake = FakeGroundbox()
+    provider = make(fake)
+
+    async def scenario() -> Any:
+        sandbox_id = await new_box(provider)
+        fake.next_exec = {"exit_code": 3}  # the join found a directory at the destination
+        return await provider.files_write(sandbox_id, "/tmp", stream(b"x" * 2500), size=2500)
+
+    raises("invalid_request", scenario())
+    assert "mv -fT" in fake.execs[0]["args"][4] and '[ -d "$d" ]' in fake.execs[0]["args"][4]
+
+
+def test_a_stalled_download_times_out() -> None:
+    class Stalled(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield b"x"
+            raise httpx.ReadTimeout("no bytes")
+
+    fake = FakeGroundbox()
+    provider = make(fake)
+
+    async def scenario() -> Any:
+        sandbox_id = await new_box(provider)
+        fake.files[(sandbox_id, "/tmp/f")] = b"x"
+        found = await provider.files_read(sandbox_id, "/tmp/f")
+        return found
+
+    found = run(scenario())
+    assert transfer._DOWNLOAD.read == transfer.READ_IDLE_S  # pylint: disable=protected-access
+
+    async def stalled() -> None:
+        async for _ in transfer._body(  # pylint: disable=protected-access
+            httpx.Response(200, stream=Stalled())
+        ):
+            pass
+
+    raises("timeout", stalled())
+    del found
 
 
 def test_read_errors() -> None:
@@ -845,6 +936,30 @@ def test_process_output_polls_until_there_is_output() -> None:
     assert fake.requests[-1].url.params["seq"] == "16"
 
 
+def test_a_character_split_between_pages_is_decoded_whole() -> None:
+    fake = FakeGroundbox()
+    provider = make(fake)
+    text = "héllo €"
+    data = text.encode()
+    cut = data.index("€".encode()) + 1  # one byte into the three of €
+
+    async def scenario() -> tuple[Any, Any]:
+        sandbox_id = await new_box(provider)
+        process = await provider.process_start(sandbox_id, ProcessStartRequest(argv=["x"]))
+        fake.commands[process.id]["pages"] = [
+            {"stdout": b64(data[:cut]), "seq": 5},
+            {"stdout": b64(data[cut:]), "seq": 9, "done": True, "exit_code": 0},
+        ]
+        first = await provider.process_output(sandbox_id, process.id)
+        last = await provider.process_output(sandbox_id, process.id, cursor=first.next_cursor)
+        return first, last
+
+    first, last = run(scenario())
+    assert "".join(c.data for c in first.chunks) + "".join(c.data for c in last.chunks) == text
+    assert "\ufffd" not in "".join(c.data for c in first.chunks + last.chunks)
+    assert first.next_cursor.startswith("5.")
+
+
 def test_process_output_errors() -> None:
     provider = make(FakeGroundbox())
 
@@ -882,6 +997,24 @@ def test_cost_is_priced_from_the_usage_record() -> None:
     assert abs(line.amount_usd - line.quantity * Decimal("0.04")) <= Decimal("0.000000005")
     assert (line.start, line.end) == (datetime(2026, 11, 23, 10, 0, tzinfo=UTC),) * 2
     assert final.as_of == line.end
+
+
+def test_cost_is_accruing_until_the_closing_figure_settles() -> None:
+    fake = FakeGroundbox()
+    provider = make(fake)
+    fake.usage = {"running_seconds": 60, "storage_gb_hours": 0}
+    fake.usage_date = "Mon, 23 Nov 2026 10:00:30 GMT"  # 30 s after the sandbox ended
+
+    async def scenario() -> Any:
+        sandbox_id = await new_box(provider)
+        await provider.destroy(sandbox_id)
+        early = await provider.cost(sandbox_id)
+        fake.usage_date = "Mon, 23 Nov 2026 10:01:00 GMT"
+        return early, await provider.cost(sandbox_id)
+
+    early, settled = run(scenario())
+    assert (early.status, settled.status) == ("accruing", "final")
+    assert early.lines[0].end == datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
 
 
 def test_cost_counts_a_kept_disk() -> None:

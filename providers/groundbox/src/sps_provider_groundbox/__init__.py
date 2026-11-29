@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Groundbox
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
-"""The Groundbox adapter: a 1.0 `Provider` over Groundbox's public API (https://api.groundbox.dev).
+"""The Groundbox adapter: a 1.1 `Provider` over Groundbox's public API (https://api.groundbox.dev).
 
 A sandbox is a Groundbox sandbox, a Linux microVM. Its labels are its `metadata`, its lifetime is
 `timeout_minutes`, and a create's `Idempotency-Key` is Groundbox's own header, so the adapter
@@ -56,6 +56,8 @@ from sps_provider_groundbox.facts import (
     MAX_PROCESS_S,
     MAX_RUN_S,
     MAX_WAIT_S,
+    STORAGE_PRICE,
+    STORAGE_UNIT,
     build_discovery,
 )
 
@@ -116,6 +118,19 @@ _STATES: dict[str, str] = {
     "stopped": "destroyed",
     "failed": "destroyed",
 }
+
+
+def _state(status: str) -> str:
+    """The standard's state for a Groundbox status. A status this adapter does not know is
+    never read as an end: the sandbox may still be live."""
+    try:
+        return _STATES[status]
+    except KeyError:
+        raise SpsError(
+            "provider_error", f"Groundbox reported an unknown status {status!r}"[:1024]
+        ) from None
+
+
 _STARTING = frozenset({"queued", "starting", "resuming"})
 _ENDED = frozenset({"stopping", "stopped", "failed"})
 _AT_END: dict[str, str] = {"delete": "destroyed", "pause": "paused"}
@@ -132,7 +147,10 @@ CREATE_WAIT_S = 120  # how long `create` waits for a sandbox that is still start
 # `POST /exec` answers with the last 4 MB of a stream. A stream this long may have lost its
 # start, so the adapter reads it again from the command's log.
 EXEC_TAIL_BYTES = 3 * 1024 * 1024
-_STORAGE_USD_PER_GB_HOUR = Decimal("0.05") / 720  # $0.05 per GB for a 30-day month
+# Groundbox writes the closing usage in the same transaction that marks a sandbox ended. A box
+# that answers a stop before the VM's own finish arrives still adds the VM's last seconds when
+# that finish lands, so a cost reads `accruing` until this long after the end.
+COST_SETTLES_S = 60
 _HOUR = Decimal(3600)
 
 
@@ -144,8 +162,38 @@ def _text(data: bytes) -> str:
     return data.decode("utf-8", "replace")
 
 
+def _held_back(data: bytes) -> int:
+    """How many bytes at the end of `data` start a UTF-8 character that is not complete yet."""
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte & 0xC0 != 0x80:  # the lead byte of the last character
+            need = 2 if byte >> 5 == 0x6 else 3 if byte >> 4 == 0xE else 4 if byte >> 3 == 0x1E else 1
+            return back if need > back else 0
+    return 0
+
+
+def _cursor(seq: int, out: bytes, err: bytes) -> str:
+    """A process_output cursor: Groundbox's position, then the bytes of a character that each
+    stream's page ended inside, which the next page puts in front of its own."""
+    return f"{seq}.{out.hex()}.{err.hex()}" if out or err else str(seq)
+
+
+def _parse_cursor(cursor: str | None) -> tuple[int, bytes, bytes]:
+    if not cursor:
+        return 0, b"", b""
+    try:
+        seq, _, rest = cursor.partition(".")
+        out, _, err = rest.partition(".")
+        held = bytes.fromhex(out), bytes.fromhex(err)
+        if max(len(held[0]), len(held[1])) > 3:
+            raise ValueError(cursor)
+        return int(seq), held[0], held[1]
+    except ValueError:
+        raise SpsError("invalid_request", "cursor is not one that process_output gave") from None
+
+
 class GroundboxProvider(Provider):
-    """A 1.0 provider over Groundbox's sandbox API."""
+    """A 1.1 provider over Groundbox's sandbox API."""
 
     def __init__(
         self,
@@ -232,7 +280,7 @@ class GroundboxProvider(Provider):
         return Sandbox(
             id=row["id"],
             sandbox_class=CLASS,
-            state=_STATES.get(row["status"], "destroyed"),  # type: ignore[arg-type]
+            state=_state(row["status"]),  # type: ignore[arg-type]
             size=Size(cpu=row["cpus"], memory_mib=row["memory_gb"] * 1024),
             region=None,
             image=image if isinstance(image, str) else None,
@@ -447,12 +495,7 @@ class GroundboxProvider(Provider):
         # GET /sandboxes/{id}/commands/{exec_id}/output?seq= answers at once with at most 1 MB
         # from that position, so the adapter asks again until there is output, the command has
         # ended or `wait_ms` has passed.
-        try:
-            seq = int(cursor) if cursor else 0
-        except ValueError:
-            raise SpsError(
-                "invalid_request", "cursor is not one that process_output gave"
-            ) from None
+        seq, held_out, held_err = _parse_cursor(cursor)
         if seq < 0 or wait_ms < 0:
             raise SpsError("invalid_request", "cursor and wait_ms cannot be negative")
         remaining = min(wait_ms / 1000, MAX_WAIT_S)
@@ -474,6 +517,13 @@ class GroundboxProvider(Provider):
             raise SpsError(
                 "provider_error", "Groundbox has no exit status for the command", outcome="unknown"
             )
+        # A page can end inside a character: hold its first bytes back for the next page, so
+        # it is decoded whole. The last page decodes what is left as it is.
+        out, err = held_out + out, held_err + err
+        keep_out = 0 if done else _held_back(out)
+        keep_err = 0 if done else _held_back(err)
+        held_out, held_err = out[len(out) - keep_out :], err[len(err) - keep_err :]
+        out, err = out[: len(out) - keep_out], err[: len(err) - keep_err]
         chunks = [
             OutputChunk(stream, _text(data))  # type: ignore[arg-type]
             for stream, data in (("stdout", out), ("stderr", err))
@@ -481,7 +531,7 @@ class GroundboxProvider(Provider):
         ]
         return OutputPage(
             chunks=chunks,
-            next_cursor=str(page["seq"]),
+            next_cursor=_cursor(page["seq"], held_out, held_err),
             gap=bool(page["skipped_bytes"]) or bool(page["truncated"]),
             stdout_closed=done,
             stderr_closed=done,
@@ -498,27 +548,30 @@ class GroundboxProvider(Provider):
         row = await self._json("GET", f"/sandboxes/{sandbox_id}")
         resp = await self._req("GET", f"/sandboxes/{sandbox_id}/usage")
         usage = resp.json()
-        final = row["status"] in ("stopped", "failed")
+        ended = row["status"] in ("stopped", "failed")
         start = _stamp(row.get("started_at") or row["created_at"])
-        end = _stamp(row["stopped_at"]) if final and row.get("stopped_at") else None
-        if end is not None:
-            as_of = end
-        else:  # Groundbox's clock at the read, never the adapter's
-            try:
-                as_of = parsedate_to_datetime(resp.headers.get("date", ""))
-            except (TypeError, ValueError):
-                as_of = start
+        end = _stamp(row["stopped_at"]) if ended and row.get("stopped_at") else None
+        try:  # Groundbox's clock at the read, never the adapter's
+            read_at: datetime | None = parsedate_to_datetime(resp.headers.get("date", ""))
+        except (TypeError, ValueError):
+            read_at = None
+        final = (
+            end is not None
+            and read_at is not None
+            and (read_at - end).total_seconds() >= COST_SETTLES_S
+        )
+        as_of = end if final and end is not None else (read_at or start)
         lines: list[CostLine] = []
         seconds = Decimal(str(usage["running_seconds"]))
-        if seconds > 0 or final:
+        if seconds > 0 or ended:
             quantity = (Decimal(row["cpus"]) * seconds / _HOUR).quantize(Decimal("1e-12"))
             amount = (quantity * CPU_PRICE).quantize(Decimal("1e-8"))
             lines.append(CostLine("cpu", amount, quantity, CPU_UNIT, start, end))
         stored = Decimal(str(usage["storage_gb_hours"]))
         if stored > 0:  # a sandbox that was paused or shut down with its disk kept
             quantity = stored.quantize(Decimal("1e-12"))
-            amount = (quantity * _STORAGE_USD_PER_GB_HOUR).quantize(Decimal("1e-8"))
-            lines.append(CostLine("disk", amount, quantity, "gb_hour", start, end))
+            amount = (quantity * STORAGE_PRICE).quantize(Decimal("1e-8"))
+            lines.append(CostLine("disk", amount, quantity, STORAGE_UNIT, start, end))
         return Cost(
             sandbox_id=sandbox_id,
             status="final" if final else "accruing",

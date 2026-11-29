@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Groundbox
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
-"""Translate a 1.0 `CreateRequest` into the body of Groundbox's `POST /v1/sandboxes`."""
+"""Translate a 1.1 `CreateRequest` into the body of Groundbox's `POST /v1/sandboxes`."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from sandbox_provider_spec.v1 import CreateRequest, SpsError
 
 from sps_provider_groundbox.facts import (
     CLASS,
+    LIBC,
+    MAX_PROCESS_S,
+    MAX_RUN_S,
+    PACKAGE_MANAGER,
     DEFAULT_SIZE,
     IMAGE,
     LIFETIME_STEP_S,
@@ -23,6 +27,16 @@ from sps_provider_groundbox.facts import (
 )
 
 _MIB_PER_GB = 1024
+# Asks met when the class's one stated value is among them (`vocabulary.md`, "It fits when").
+_ONE_OF: dict[str, tuple[str, str]] = {
+    "arch": ("amd64", "Groundbox sandboxes are amd64"),
+    "root": ("sudo", "Groundbox's default user has root through sudo"),
+    "kernel": ("dedicated", "A Groundbox sandbox is a microVM with its own kernel"),
+    "package_manager": (PACKAGE_MANAGER, f"Groundbox's image uses {PACKAGE_MANAGER}"),
+    "libc": (LIBC, f"Groundbox's image uses {LIBC}"),
+}
+# Asks met when the class's stated maximum is at least the ask.
+_AT_MOST: dict[str, int] = {"run_seconds": MAX_RUN_S, "process_seconds": MAX_PROCESS_S}
 
 
 def _number(key: str, value: object) -> float:
@@ -49,12 +63,15 @@ def plan_size(resources: Mapping[str, object]) -> dict[str, int]:
             memory_min = _number(key, value)
         elif key == "disk_min_mib":
             disk_min = _number(key, value)
-        elif key == "arch":
-            if not _offers(value, "amd64"):
-                raise SpsError("unsupported", "Groundbox sandboxes are amd64")
-        elif key == "root":
-            if not _offers(value, "sudo"):
-                raise SpsError("unsupported", "Groundbox's default user has root through sudo")
+        elif key in _ONE_OF:
+            offered, why = _ONE_OF[key]
+            if not _offers(value, offered):
+                raise SpsError("unsupported", why)
+        elif key in _AT_MOST:
+            if _number(key, value) > _AT_MOST[key]:
+                raise SpsError(
+                    "unsupported", f"Groundbox's {key} is at most {_AT_MOST[key]} seconds"
+                )
         else:
             raise SpsError("unsupported", f"Groundbox cannot meet resources.{key}")
     if cpu_min is None and memory_min is None:

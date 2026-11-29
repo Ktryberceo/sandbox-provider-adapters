@@ -52,11 +52,19 @@ OUTPUT_BYTES = 16 * 1024 * 1024
 PROCESS_OUTPUT_BYTES = 1024 * 1024
 PROCESS_RETENTION_S = 3600  # an hour after a command ends its output is cut to the last 64 KB
 # Measured 2026-11-23: `GET /usage` stated the closing figure 1 s after a delete and after a
-# timeout, and it did not change in the 100 s that followed.
-COST_FINAL_WITHIN_S = 60
+# timeout, and it did not change in the 100 s that followed. The adapter waits 60 s past the end
+# before it calls a cost final (`COST_SETTLES_S`), so a cost is final within 90 s.
+COST_FINAL_WITHIN_S = 90
 
 CPU_UNIT = "vcpu_hour"
 CPU_PRICE = Decimal("0.04")  # https://groundbox.dev/pricing, read 2026-11-23
+# A paused or shut-down sandbox's kept memory and disk: $0.05 per GB (10^9 bytes) for a 30-day
+# month, billed by the second. A 30-day month is 720 hours, not the 730 of `gb_month`, so the
+# price is stated per GB-hour: $0.05 / 720, to sixteen places. The cost lines use this figure.
+STORAGE_UNIT = "gb_hour"
+STORAGE_PRICE = (Decimal("0.05") / 720).quantize(Decimal("1e-16"))
+PACKAGE_MANAGER = "apt"
+LIBC = "glibc"
 
 LIMITS = Limits(
     file_bytes=FILE_BYTES,
@@ -90,8 +98,8 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
             "default_user": "runner",
             "default_cwd": "/home/runner",
             "root": ["sudo"],
-            "package_manager": "apt",
-            "libc": "glibc",
+            "package_manager": PACKAGE_MANAGER,
+            "libc": LIBC,
             "needs": {"sizes": [NEED_CARD], "max_lifetime_seconds": [NEED_CARD]},
             "unmet_limits": {"max_lifetime_seconds": {NEED_CARD: TRIAL_MAX_LIFETIME_S}},
         },
@@ -110,6 +118,14 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
             Price("cpu", CPU_PRICE, CPU_UNIT, "allocated", increment_seconds=1),
             Price("memory", Decimal(0), "gib_hour", "allocated", included=True),
             Price("disk", Decimal(0), "gib_hour", "allocated", included=True),
+            Price(
+                "disk",
+                STORAGE_PRICE,
+                STORAGE_UNIT,
+                "used",
+                states=("paused", "stopped"),
+                increment_seconds=1,
+            ),
             Price("egress", Decimal(0), "gb", "used", included=True),
         ),
         gates={},
@@ -117,7 +133,7 @@ def build_discovery(provider_id: str, provider_name: str) -> Discovery:
         operations=("run.base64",),
     )
     return Discovery(
-        spec_version="1.0",
+        spec_version="1.1",
         provider=ProviderInfo(provider_id, provider_name, DOCS_URL),
         limits=LIMITS,
         classes=(klass,),

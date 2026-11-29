@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: Groundbox -->
 <!-- SPDX-License-Identifier: PolyForm-Shield-1.0.0 -->
 
-# Groundbox: an SPS 1.0 provider adapter
+# Groundbox: an SPS 1.1 provider adapter
 
-`sps_provider_groundbox` implements the ten required Sandbox Provider Spec 1.0 operations and
+`sps_provider_groundbox` implements the ten required Sandbox Provider Spec 1.1 operations and
 `cost` over [Groundbox](https://groundbox.dev)'s public API (`https://api.groundbox.dev/v1`,
 [reference](https://api.groundbox.dev/openapi.json)). A sandbox is a Groundbox sandbox: a Linux
 microVM with its own kernel, running Groundbox's Ubuntu 24.04 image as the user `runner`, who has
@@ -72,7 +72,7 @@ writes nothing of its own on a sandbox.
 No optional section is claimed yet. Groundbox has pause and resume, snapshots, forks, preview
 URLs, a terminal over WebSocket, volumes, custom images from a registry or a Dockerfile, an
 egress allowlist and hidden secrets, and the adapter can grow into them. Groundbox also runs
-macOS and Windows machines for CI, which SPS 1.0 has no class for.
+macOS and Windows machines for CI, which SPS 1.1 has no class for.
 
 ## Run the tester
 
